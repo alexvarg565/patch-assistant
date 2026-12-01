@@ -3,8 +3,9 @@
 Patch is a local-first AI desktop companion and engineering assistant for Windows.
 This Computer Engineering portfolio project provides a PySide6 desktop interface
 with local AI chat through PydanticAI and Ollama. Conversations retain context for
-the current application session. Persistent memory, tools, filesystem access, and
-Arduino integration are not implemented.
+the current application session. An optional Arduino Uno LCD displays application
+status. Persistent memory, tools, filesystem access, and actuator control are not
+implemented.
 
 ## Development setup
 
@@ -105,7 +106,149 @@ the transcript but are excluded from model context. Restarting Patch clears both
 
 Error/Offline remain visible until the next submission. Start Ollama or pull the
 missing model as directed, then submit again. There are no automatic retries or
-background health polls.
+background AI health polls. The independent hardware link uses a serial heartbeat.
+
+## Optional Arduino LCD
+
+Required hardware is the already-tested Arduino Uno R3, USB data cable, and a
+16×2 HD44780-compatible parallel LCD with the existing power, ground, contrast,
+and backlight wiring. Keep the working wiring unchanged. The sketch uses the
+standard [Arduino LiquidCrystal library](https://docs.arduino.cc/libraries/liquidcrystal/)
+in 4-bit mode:
+
+```cpp
+LiquidCrystal lcd(12, 11, 5, 4, 3, 2);
+```
+
+| LCD signal | Uno digital pin |
+| --- | --- |
+| RS | 12 |
+| E | 11 |
+| D4 | 5 |
+| D5 | 4 |
+| D6 | 3 |
+| D7 | 2 |
+
+LCD row one always reads `PATCH`; row two shows Ready, Thinking, Responding,
+Error, or Offline. Every row is limited to 16 characters. Existing LCD power,
+R/W, and contrast connections should remain as they were for `PATCH ONLINE`.
+
+### Upload and test independently first
+
+1. Close Patch or disconnect Hardware in Patch so the port is released.
+2. In Arduino IDE, open `firmware/patch_status/patch_status.ino`.
+3. Select **Arduino Uno** (Arduino AVR Boards) and your board's COM port under
+   Tools → Port. Use the standard **LiquidCrystal** library, not an I2C replacement.
+4. Click **Verify**, then **Upload**. This replaces the previous LCD test sketch.
+5. Open Serial Monitor at **9600 baud**, with **Newline** (or **Both NL & CR**).
+6. Wait for the Uno to reset. Expect `PATCH 1 BOOT`; the LCD starts at `PATCH`
+   / `Offline`. Send `HELLO 1` and expect `PATCH 1 READY`.
+7. Send each state command below, checking the acknowledgement and LCD. Send the
+   next command within eight seconds; without host traffic the watchdog displays
+   Offline and reports `PATCH 1 LOST`. No blocking `delay()` is used.
+8. Send `STATE UNKNOWN`, an empty line, and `HELLO 2`. Expect errors without a
+   change to the current display. Send a line of 40 `X` characters to check
+   overflow rejection, then `STATE READY` to check recovery at the next newline.
+9. **Close Serial Monitor before connecting from Patch. Only one application may
+   own the COM port at a time.** Also close serial terminals before uploading.
+
+The sketch was compiled for `arduino:avr:uno` using the installed AVR 1.8.8 core
+and existing LiquidCrystal library: 3,610 bytes flash and 388 bytes global RAM.
+Compilation is not an upload or a physical LCD test; those steps still require
+manual verification on your board.
+
+### Serial protocol version 1
+
+The transport is USB serial **9600, 8 data bits, no parity, 1 stop bit**, no flow
+control. Commands are case-sensitive, newline-terminated ASCII. CRLF is accepted;
+bare CR is not a terminator. Version 1 is negotiated with `HELLO 1`; state frames
+then use the minimal `STATE <NAME>` form. For independent Serial Monitor testing,
+the firmware also accepts a valid STATE without a preceding HELLO.
+
+| Host command (follow with newline) | Device response | LCD second row |
+| --- | --- | --- |
+| `HELLO 1` | `PATCH 1 READY` | Unchanged |
+| `STATE READY` | `OK READY` | Ready |
+| `STATE THINKING` | `OK THINKING` | Thinking |
+| `STATE RESPONDING` | `OK RESPONDING` | Responding |
+| `STATE ERROR` | `OK ERROR` | Error |
+| `STATE OFFLINE` | `OK OFFLINE` | Offline |
+
+Example bytes: `STATE THINKING\n` → `OK THINKING\r\n`. Device responses end in
+CRLF. Unsolicited events are `PATCH 1 BOOT` after reset and `PATCH 1 LOST` after
+eight seconds without valid host traffic. Invalid commands yield `ERR COMMAND`,
+unsupported HELLO versions yield `ERR VERSION`, and excessive input yields
+`ERR OVERFLOW`. Errors never change the LCD or refresh the watchdog.
+
+The Uno uses one 32-byte command buffer (31 printable characters plus NUL).
+Overflow, embedded CR, control bytes, and non-ASCII input cause the entire line
+to be discarded through its newline. There is no JSON, dynamic String, or serial
+`readStringUntil()` timeout in the firmware loop.
+
+### Connect from Patch
+
+1. Run `uv sync --locked`, then `uv run --locked patch-assistant`.
+2. Expand the workspace. In **Hardware**, click **Refresh ports**.
+3. Explicitly select the Arduino's COM port and click **Connect**. There is no
+   automatic port selection, connection, or scanning at launch.
+4. Allow up to six seconds for the reset/handshake. The Hardware label should say
+   `Connected | COMx`, and the LCD should show Patch's current application state.
+5. Send a chat message: expect Thinking, briefly Responding, then Ready. The
+   response is buffered, so Responding can be too brief to read on the LCD.
+6. Click **Disconnect** or close Patch. A best-effort Offline command is sent and
+   the port is released. Closing waits asynchronously for serial work to finish;
+   the GUI does not block or forcibly terminate the thread.
+
+Identify the port using Arduino IDE's port menu or Windows Device Manager →
+Ports (COM & LPT). Alternatively, list ports without opening them:
+
+```powershell
+uv run --locked python -m serial.tools.list_ports -v
+```
+
+Compare the list before and after connecting the USB cable if descriptions are
+ambiguous. COM assignments can change after reconnecting; refresh and select
+again. Selecting another serial device may send the HELLO probe, so select only
+the intended Arduino.
+
+Hardware **Disconnected** or a serial error does not change the AI's Ready,
+Thinking, Error, or Offline state. Conversely, AI **Offline** can be displayed on
+a perfectly healthy, connected LCD. The panel's connection label distinguishes
+these cases. Patch continues chatting without hardware.
+
+The serial service uses finite [pySerial read/write timeouts](https://pyserial.readthedocs.io/en/latest/pyserial_api.html):
+0.1 s reads and 0.8 s writes/acknowledgements. HELLO
+is retried every 0.3 s during startup and sent as a heartbeat about every two
+seconds while idle. Only acknowledged states are cached; identical states do not
+cause repeated STATE writes. Reset/watchdog events invalidate the cache so the
+current state is resent. All port enumeration, opening, reads, writes, and closing
+run in the hardware worker, separate from inference and GUI widgets. USB driver
+open/close latency is controlled by Windows rather than pySerial's read timeout.
+
+### Hardware troubleshooting and manual acceptance checks
+
+- **No ports:** check the USB data cable and Device Manager, then Refresh ports.
+- **Busy/access denied:** close Arduino Serial Monitor, other terminals, and other
+  Patch instances. Only one application can open the same COM port.
+- **Handshake timeout:** verify the correct sketch, board, selected COM port, and
+  9600 baud. An older `PATCH ONLINE` sketch does not implement this protocol.
+- **Write/ack error:** check the cable, firmware, and board power; explicitly
+  reconnect. The service closes a failed link instead of retrying indefinitely.
+- **Port disappears:** Patch should show a hardware error within roughly three
+  seconds while idle. Reconnect USB, refresh the port list, and connect again.
+  There is no automatic reconnection.
+- **LCD blank/blocks:** return to the previously working contrast and power setup;
+  do not change the specified six signal-pin assignments.
+- **LCD goes Offline in Serial Monitor:** this is expected after eight seconds
+  without traffic. Patch's heartbeat keeps the connection alive.
+
+After the independent firmware check, manually verify a chat with the LCD
+connected, Disconnect/reconnect, unplug during a chat (chat must continue), and
+window close while connected. After close, reopen Serial Monitor to confirm the
+port was released. Check both a normal desktop session and the existing
+always-on-top/expand controls. These physical acceptance checks have **not** been
+performed automatically. Automated hardware tests use in-memory serial devices
+and do not access an Arduino or COM port.
 
 ## Architecture
 
@@ -114,17 +257,25 @@ src/patch_assistant/
     __init__.py
     app.py             # QApplication, existing stylesheet, service wiring, main
     config.py          # Local model settings and Patch identity
+    hardware.py        # Qt-independent pySerial protocol and port lifecycle
     services.py        # Qt-independent inference, session history, AppState, ChatError
     ui/
         __init__.py
         window.py      # PatchWindow, widgets, and UI interactions
         chat_worker.py # QThread/asyncio bridge with result and failure signals
+        hardware_panel.py # Expanded controls and serial worker with queued signals
+firmware/
+    patch_status/
+        patch_status.ino # Uno LiquidCrystal firmware, protocol version 1
 tests/
     conftest.py        # Offscreen Qt setup and widget lifecycle fixtures
     test_window.py
     test_services.py
     test_entrypoint.py
     test_ollama_live.py # Opt-in real-server desktop smoke check
+    fake_serial.py
+    test_hardware.py
+    test_hardware_ui.py
 ```
 
 Startup constructs one chat service and injects it into the window. Each accepted
@@ -135,8 +286,8 @@ slots; the worker never touches widgets. The existing stylesheet and layout are
 preserved.
 
 `AppState` and `ChatError` are independent of Qt. The window emits `state_changed`
-for presentation transitions, providing a future connection point for status
-consumers. Inference and model configuration stay outside UI code.
+for presentation transitions, forwarding the same states to the optional serial
+worker. Inference and model configuration stay outside UI code.
 
 There is no Cancel button yet. Closing during generation defers window closure
 until the request completes or its deadline expires, with a visible closing
@@ -165,7 +316,8 @@ used to mock and verify request serialization without a running server.
 
 Startup tests check the installed console entry point and module launcher in
 separate processes. They show the real window, schedule an immediate exit through
-the Qt event loop, and enforce a 15-second subprocess timeout. A 30-second pytest
+the Qt event loop, and enforce a 30-second subprocess timeout (including cold
+dependency imports). A 30-second pytest
 faulthandler setting provides stack traces for stalled tests; it is diagnostic,
 not a general test timeout.
 

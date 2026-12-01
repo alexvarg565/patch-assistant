@@ -9,6 +9,7 @@ authors = [
 requires-python = ">=3.12"
 dependencies = [
     "pydantic-ai-slim[openai]>=2.77.0",
+    "pyserial>=3.5",
     "pyside6>=6.12.0",
 ]
 

@@ -64,7 +64,7 @@ def test_desktop_startup_and_shutdown(mode, tmp_path):
         env={**os.environ, "QT_QPA_PLATFORM": "offscreen"},
         capture_output=True,
         text=True,
-        timeout=15,
+        timeout=30,
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr

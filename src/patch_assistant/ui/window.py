@@ -11,14 +11,20 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from patch_assistant.hardware import HardwareService
 from patch_assistant.services import AppState, ChatError, ChatService
 from patch_assistant.ui.chat_worker import ChatWorker
+from patch_assistant.ui.hardware_panel import HardwarePanel
 
 
 class PatchWindow(QWidget):
     state_changed = Signal(object)
 
-    def __init__(self, chat_service: ChatService | None = None) -> None:
+    def __init__(
+        self,
+        chat_service: ChatService | None = None,
+        hardware_service: HardwareService | None = None,
+    ) -> None:
         super().__init__()
 
         self.chat_service = chat_service if chat_service is not None else ChatService()
@@ -41,6 +47,11 @@ class PatchWindow(QWidget):
         self.history.setReadOnly(True)
         self.history.hide()
 
+        self.hardware = HardwarePanel(hardware_service, self)
+        self.hardware.hide()
+        self.state_changed.connect(self.hardware.set_app_state)
+        self.hardware.shutdown_finished.connect(self._try_close)
+
         self.message = QLineEdit()
         self.message.setPlaceholderText("Message Patch...")
         self.message.returnPressed.connect(self.send_message)
@@ -61,6 +72,7 @@ class PatchWindow(QWidget):
         layout.addWidget(title)
         layout.addWidget(self.status)
         layout.addWidget(self.history)
+        layout.addWidget(self.hardware)
         layout.addLayout(input_row)
         layout.addWidget(self.expand_button)
         layout.addWidget(always_on_top)
@@ -126,16 +138,26 @@ class PatchWindow(QWidget):
     def closeEvent(self, event: QCloseEvent) -> None:
         # Never destroy a running QThread or block the GUI waiting for inference.
         # Closing is deferred until completion or the request's deadline.
-        if self._worker is not None:
-            self._closing = True
-            self.status.setText("● Finishing request before closing...")
+        self._closing = True
+        self.hardware.begin_shutdown()
+        if self._worker is not None or not self.hardware.stopped:
+            if self._worker is not None:
+                self.status.setText("● Finishing request before closing...")
             event.ignore()
         else:
             event.accept()
 
+    @Slot()
+    def _try_close(self) -> None:
+        if self._closing and self._worker is None and self.hardware.stopped:
+            self.close()
+
     def toggle_workspace(self) -> None:
         self.expanded = not self.expanded
         self.history.setVisible(self.expanded)
+        self.hardware.setVisible(self.expanded)
+        # Recompute layout minimums before shrinking after hiding the group box.
+        self.layout().activate()
 
         if self.expanded:
             self.resize(700, 480)
