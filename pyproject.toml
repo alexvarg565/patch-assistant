@@ -1,7 +1,7 @@
 [project]
 name = "patch-assistant"
 version = "0.1.0"
-description = "Add your description here"
+description = "Patch, a local-first AI desktop companion and engineering assistant for Windows"
 readme = "README.md"
 authors = [
     { name = "Alex Vargas", email = "alexvarg565@gmail.com" }
@@ -12,7 +12,7 @@ dependencies = [
 ]
 
 [project.scripts]
-patch-assistant = "patch_assistant:main"
+patch-assistant = "patch_assistant.app:main"
 
 [build-system]
 requires = ["uv_build>=0.13.10,<0.14.0"]
@@ -23,3 +23,15 @@ dev = [
     "pytest>=9.2.0",
     "ruff>=0.17.6",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--strict-markers"
+faulthandler_timeout = 30
+
+[tool.ruff]
+target-version = "py312"
+line-length = 88
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
