@@ -1,4 +1,5 @@
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal, Slot
+from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QHBoxLayout,
@@ -10,14 +11,20 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from patch_assistant.services import ChatService
+from patch_assistant.services import AppState, ChatError, ChatService
+from patch_assistant.ui.chat_worker import ChatWorker
 
 
 class PatchWindow(QWidget):
+    state_changed = Signal(object)
+
     def __init__(self, chat_service: ChatService | None = None) -> None:
         super().__init__()
 
         self.chat_service = chat_service if chat_service is not None else ChatService()
+        self.state = AppState.READY
+        self._worker: ChatWorker | None = None
+        self._closing = False
         self.expanded = False
         self.setWindowTitle("Patch | Desktop Companion")
         self.resize(360, 220)
@@ -27,7 +34,7 @@ class PatchWindow(QWidget):
         title = QLabel("PATCH")
         title.setStyleSheet("font-size: 25px; font-weight: bold;")
 
-        self.status = QLabel("● Desktop ready | AI not connected yet")
+        self.status = QLabel("● Ready | Local AI")
         self.status.setStyleSheet("color: #6ee7b7;")
 
         self.history = QPlainTextEdit()
@@ -38,12 +45,12 @@ class PatchWindow(QWidget):
         self.message.setPlaceholderText("Message Patch...")
         self.message.returnPressed.connect(self.send_message)
 
-        send_button = QPushButton("Send")
-        send_button.clicked.connect(self.send_message)
+        self.send_button = QPushButton("Send")
+        self.send_button.clicked.connect(self.send_message)
 
         input_row = QHBoxLayout()
         input_row.addWidget(self.message)
-        input_row.addWidget(send_button)
+        input_row.addWidget(self.send_button)
 
         self.expand_button = QPushButton("Expand workspace")
         self.expand_button.clicked.connect(self.toggle_workspace)
@@ -59,6 +66,8 @@ class PatchWindow(QWidget):
         layout.addWidget(always_on_top)
 
     def send_message(self) -> None:
+        if self._worker is not None or self._closing:
+            return
         text = self.message.text().strip()
         if not text:
             return
@@ -67,8 +76,62 @@ class PatchWindow(QWidget):
             self.toggle_workspace()
 
         self.history.appendPlainText(f"You: {text}")
-        self.history.appendPlainText(f"Patch: {self.chat_service.reply(text)}\n")
         self.message.clear()
+        self.message.setEnabled(False)
+        self.send_button.setEnabled(False)
+        self._set_state(AppState.THINKING)
+
+        self._worker = ChatWorker(self.chat_service, text, self)
+        self._worker.succeeded.connect(
+            self._receive_reply, Qt.ConnectionType.QueuedConnection
+        )
+        self._worker.failed.connect(
+            self._receive_error, Qt.ConnectionType.QueuedConnection
+        )
+        self._worker.finished.connect(
+            self._finish_request, Qt.ConnectionType.QueuedConnection
+        )
+        self._worker.start()
+
+    def _set_state(self, state: AppState) -> None:
+        self.state = state
+        self.status.setText(f"● {state.value} | Local AI")
+        self.state_changed.emit(state)
+
+    @Slot(str)
+    def _receive_reply(self, text: str) -> None:
+        self._set_state(AppState.RESPONDING)
+        self.history.appendPlainText(f"Patch: {text}\n")
+
+    @Slot(object)
+    def _receive_error(self, error: ChatError) -> None:
+        self._set_state(error.state)
+        self.history.appendPlainText(f"Patch: {error}\n")
+
+    @Slot()
+    def _finish_request(self) -> None:
+        worker = self._worker
+        self._worker = None
+        if worker is not None:
+            worker.deleteLater()
+        if self.state == AppState.RESPONDING:
+            self._set_state(AppState.READY)
+        self.message.setEnabled(True)
+        self.send_button.setEnabled(True)
+        if self._closing:
+            self.close()
+        else:
+            self.message.setFocus()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        # Never destroy a running QThread or block the GUI waiting for inference.
+        # Closing is deferred until completion or the request's deadline.
+        if self._worker is not None:
+            self._closing = True
+            self.status.setText("● Finishing request before closing...")
+            event.ignore()
+        else:
+            event.accept()
 
     def toggle_workspace(self) -> None:
         self.expanded = not self.expanded

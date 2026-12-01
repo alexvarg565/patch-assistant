@@ -8,6 +8,7 @@ authors = [
 ]
 requires-python = ">=3.12"
 dependencies = [
+    "pydantic-ai-slim[openai]>=2.77.0",
     "pyside6>=6.12.0",
 ]
 
@@ -20,6 +21,7 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
+    "httpx2>=2.17.0",
     "pytest>=9.2.0",
     "ruff>=0.17.6",
 ]
@@ -28,6 +30,7 @@ dev = [
 testpaths = ["tests"]
 addopts = "--strict-markers"
 faulthandler_timeout = 30
+markers = ["ollama: opt-in live local Ollama integration checks"]
 
 [tool.ruff]
 target-version = "py312"
