@@ -5,7 +5,7 @@ import threading
 
 from PySide6.QtCore import QThread, Signal
 
-from patch_assistant.services import ChatError, ChatService
+from patch_assistant.services import ChatError, ChatReply, ChatService
 
 
 class ChatWorker(QThread):
@@ -21,11 +21,20 @@ class ChatWorker(QThread):
         self._task_lock = threading.Lock()
         self._loop = None
         self._task = None
+        self.reply: ChatReply | None = None
+        self.error: ChatError | None = None
+        self.was_cancelled = False
+
+    @property
+    def cancellation_requested(self) -> bool:
+        return self._cancel_requested.is_set()
 
     def cancel(self) -> None:
         """Request cooperative cancellation without blocking the GUI thread."""
-        self._cancel_requested.set()
         with self._task_lock:
+            if self._cancel_requested.is_set():
+                return  # Do not inject another CancelledError during HTTP cleanup.
+            self._cancel_requested.set()
             loop, task = self._loop, self._task
         if loop is not None and task is not None:
             try:
@@ -35,34 +44,46 @@ class ChatWorker(QThread):
                 pass
 
     def run(self) -> None:
-        async def invoke() -> str:
+        async def invoke() -> ChatReply:
             with self._task_lock:
                 self._loop = asyncio.get_running_loop()
                 self._task = asyncio.current_task()
-            if self._cancel_requested.is_set():
-                raise asyncio.CancelledError
-            return await self.service.reply(self.message)
+            try:
+                if self._cancel_requested.is_set():
+                    raise asyncio.CancelledError
+                return await self.service.prepare_reply(self.message)
+            finally:
+                # Cancellation after this point still discards the prepared answer,
+                # but cannot interfere with asyncio.run's own loop shutdown.
+                with self._task_lock:
+                    self._loop = None
+                    self._task = None
 
         try:
             result = asyncio.run(invoke())
             if self._cancel_requested.is_set():
+                self.was_cancelled = True
                 self.cancelled.emit()
             else:
-                self.succeeded.emit(result)
+                self.reply = result
+                self.succeeded.emit(result.text)
         except asyncio.CancelledError:
+            self.was_cancelled = True
             self.cancelled.emit()
         except ChatError as exc:
             if self._cancel_requested.is_set():
+                self.was_cancelled = True
                 self.cancelled.emit()
             else:
+                self.error = exc
                 self.failed.emit(exc)
         except Exception:
             if self._cancel_requested.is_set():
+                self.was_cancelled = True
                 self.cancelled.emit()
             else:
-                self.failed.emit(
-                    ChatError("The local AI request failed. Please try again.")
-                )
+                self.error = ChatError("The local AI request failed. Please try again.")
+                self.failed.emit(self.error)
         finally:
             with self._task_lock:
                 self._loop = None

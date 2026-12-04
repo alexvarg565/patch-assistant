@@ -234,3 +234,109 @@ def test_provider_errors_are_actionable_and_recoverable(
 def test_invalid_configuration(kwargs):
     with pytest.raises(ValueError, match="positive"):
         ChatConfig(**kwargs)
+
+
+def test_prepared_answer_changes_history_only_when_accepted():
+    seen = []
+
+    async def model_reply(messages, info):
+        seen.append(messages)
+        return ModelResponse(parts=[TextPart("Answer")])
+
+    service = ChatService(model=FunctionModel(model_reply))
+    asyncio.run(service.reply("Accepted first turn"))
+    history = list(service._history)
+    prepared = asyncio.run(service.prepare_reply("Discarded turn"))
+    assert prepared.text == "Answer"
+    assert service._history == history
+    asyncio.run(service.reply("After discard"))
+    assert [
+        p.content for m in seen[2] for p in m.parts if isinstance(p, UserPromptPart)
+    ] == ["Accepted first turn", "After discard"]
+
+
+def test_cancelling_http_request_closes_client_and_preserves_context(monkeypatch):
+    requests = []
+    clients = []
+    interrupted = []
+    started = asyncio.Event()
+
+    async def handler(request):
+        requests.append(json.loads(request.content))
+        if len(requests) == 2:
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                interrupted.append(True)
+        return httpx2.Response(200, json=completion())
+
+    def client(**kwargs):
+        instance = DefaultAsyncHttpxClient(
+            transport=httpx2.MockTransport(handler), **kwargs
+        )
+        clients.append(instance)
+        return instance
+
+    monkeypatch.setattr(services, "DefaultAsyncHttpxClient", client)
+    service = ChatService()
+
+    async def exercise():
+        await service.reply("Successful turn")
+        task = asyncio.create_task(service.prepare_reply("Cancelled turn"))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert clients[1].is_closed
+        await service.reply("Recovery turn")
+
+    asyncio.run(exercise())
+    assert interrupted == [True]
+    assert all(client.is_closed for client in clients)
+    assert [m["content"] for m in requests[2]["messages"] if m["role"] == "user"] == [
+        "Successful turn",
+        "Recovery turn",
+    ]
+
+
+def test_cancellation_during_http_close_waits_for_resource_cleanup(monkeypatch):
+    closing = asyncio.Event()
+    release = asyncio.Event()
+    closed = []
+
+    class SlowCloseTransport(httpx2.MockTransport):
+        async def aclose(self):
+            closing.set()
+            await release.wait()
+            closed.append(True)
+
+    def client(**kwargs):
+        return DefaultAsyncHttpxClient(
+            transport=SlowCloseTransport(
+                lambda request: httpx2.Response(200, json=completion())
+            ),
+            **kwargs,
+        )
+
+    monkeypatch.setattr(services, "DefaultAsyncHttpxClient", client)
+    service = ChatService()
+
+    async def exercise():
+        task = asyncio.create_task(service.prepare_reply("Undelivered turn"))
+        try:
+            await asyncio.wait_for(closing.wait(), timeout=2)
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()  # Another caller/timeout must not abort owned cleanup.
+            await asyncio.sleep(0)
+            assert not task.done()
+            assert not closed
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(exercise())
+    assert closed == [True]
+    assert service._history == []

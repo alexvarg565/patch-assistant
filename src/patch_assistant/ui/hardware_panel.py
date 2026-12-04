@@ -4,7 +4,7 @@ import queue
 import threading
 import time
 
-from PySide6.QtCore import Qt, QThread, Signal, Slot
+from PySide6.QtCore import Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtWidgets import (
     QComboBox,
     QGroupBox,
@@ -222,6 +222,9 @@ class HardwarePanel(QGroupBox):
     @Slot()
     def _worker_finished(self) -> None:
         worker = self._worker
+        if worker is not None and not worker.wait(0):
+            QTimer.singleShot(10, self._worker_finished)
+            return
         self._worker = None
         if worker is not None:
             worker.deleteLater()

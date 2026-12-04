@@ -6,7 +6,7 @@ from PySide6.QtCore import QPoint, QSize, Qt, QThread
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QCheckBox, QPushButton
 
-from patch_assistant.services import AppState, ChatError, ChatService
+from patch_assistant.services import AppState, ChatError, ChatReply, ChatService
 from patch_assistant.ui.window import PatchWindow
 
 TEST_REPLY = "Patch: Test reply\n"
@@ -117,9 +117,9 @@ def test_injected_service_receives_trimmed_message(qapp, wait_until):
         def __init__(self):
             self.messages = []
 
-        async def reply(self, message):
+        async def prepare_reply(self, message):
             self.messages.append(message)
-            return "Service reply"
+            return ChatReply("Service reply")
 
     service = RecordingChatService()
     widget = PatchWindow(chat_service=service)
@@ -145,7 +145,7 @@ class ControlledChatService(ChatService):
         self.thread_id = None
         self.error = error
 
-    async def reply(self, message):
+    async def prepare_reply(self, message):
         self.calls.append(message)
         self.thread_id = threading.get_ident()
         self.started.set()
@@ -153,7 +153,7 @@ class ControlledChatService(ChatService):
             await asyncio.sleep(0.005)
         if self.error:
             raise self.error
-        return "Controlled reply"
+        return ChatReply("Controlled reply")
 
 
 def test_background_inference_busy_state_and_responsive_controls(

@@ -6,7 +6,7 @@ import serial
 from fake_serial import FakeSerial, SerialRig
 from PySide6.QtCore import QTimer
 
-from patch_assistant.services import AppState
+from patch_assistant.services import AppState, ChatReply, ChatService
 
 
 @pytest.fixture
@@ -197,12 +197,12 @@ def test_shutdown_waits_for_chat_and_hardware_independently(
     release = threading.Event()
     started = threading.Event()
 
-    class PendingChat:
-        async def reply(self, message):
+    class PendingChat(ChatService):
+        async def prepare_reply(self, message):
             started.set()
             while not release.is_set():
                 await asyncio.sleep(0.005)
-            return "Final reply"
+            return ChatReply("Final reply")
 
     window.chat_service = PendingChat()
     try:
@@ -210,11 +210,35 @@ def test_shutdown_waits_for_chat_and_hardware_independently(
         window.send_message()
         wait_until(started.is_set)
         window.close()
-        wait_until(lambda: window.hardware.stopped)
+        wait_until(lambda: window.hardware.stopped and window._worker is None)
         assert rig.device.closed
-        assert window.isVisible()
-        assert window._worker.isRunning()
+        assert not window.isVisible()
     finally:
         release.set()
         wait_until(lambda: window._worker is None and window.hardware.stopped)
     assert not window.isVisible()
+
+
+def test_cancellation_returns_connected_lcd_to_ready(hardware_window, wait_until):
+    window, rig = hardware_window
+    refresh_and_select(window, wait_until)
+    connect(window, wait_until)
+    started = threading.Event()
+
+    class PendingChat(ChatService):
+        async def prepare_reply(self, message):
+            started.set()
+            await asyncio.Future()
+
+    window.chat_service = PendingChat()
+    window.message.setText("Cancel this turn")
+    window.send_message()
+    wait_until(started.is_set)
+    wait_until(lambda: rig.device.writes[-1] == b"STATE THINKING\n")
+    window.cancel_button.click()
+    wait_until(lambda: window._worker is None)
+    wait_until(lambda: rig.device.writes[-1] == b"STATE READY\n")
+    assert window.hardware._connected
+    assert window.state == AppState.READY
+    assert b"STATE ERROR\n" not in rig.device.writes
+    assert b"STATE RESPONDING\n" not in rig.device.writes

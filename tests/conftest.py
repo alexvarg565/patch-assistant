@@ -9,7 +9,7 @@ import pytest
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from patch_assistant.services import ChatService
+from patch_assistant.services import ChatReply, ChatService
 from patch_assistant.ui.window import PatchWindow
 
 
@@ -60,8 +60,8 @@ def wait_until(qapp):
 
 
 class FakeChatService(ChatService):
-    async def reply(self, message):
-        return "Test reply"
+    async def prepare_reply(self, message):
+        return ChatReply("Test reply")
 
 
 @pytest.fixture
