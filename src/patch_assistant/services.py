@@ -1,6 +1,7 @@
 """Qt-independent local inference, session history, and application states."""
 
 import asyncio
+from dataclasses import dataclass
 from enum import StrEnum
 
 from openai import AsyncOpenAI, DefaultAsyncHttpxClient
@@ -36,6 +37,14 @@ class ChatError(Exception):
         self.state = state
 
 
+@dataclass(frozen=True)
+class ChatReply:
+    """A prepared answer; session context changes only when the caller accepts it."""
+
+    text: str
+    history: list[ModelMessage] | None = None
+
+
 class ChatService:
     """One session, used serially by a background worker, with no Qt dependencies."""
 
@@ -47,6 +56,17 @@ class ChatService:
         self._history: list[ModelMessage] = []
 
     async def reply(self, message: str) -> str:
+        """Convenience API for callers that accept a successful answer immediately."""
+        reply = await self.prepare_reply(message)
+        self.accept_reply(reply)
+        return reply.text
+
+    def accept_reply(self, reply: ChatReply) -> None:
+        """Called serially after generation, never while another request is running."""
+        if reply.history is not None:
+            self._history = reply.history
+
+    async def prepare_reply(self, message: str) -> ChatReply:
         message = message.strip()
         if not message:
             raise ChatError("Please enter a message.")
@@ -57,21 +77,24 @@ class ChatService:
                 else:
                     # Own/close the client in this request's loop. No cross-thread
                     # connection pools, proxy environment, or automatic SDK retries.
-                    async with AsyncOpenAI(
+                    client = AsyncOpenAI(
                         base_url=self.config.base_url,
                         api_key="local-ollama",  # SDK placeholder, not a credential.
                         max_retries=0,
                         timeout=self.config.timeout_seconds,
                         http_client=DefaultAsyncHttpxClient(trust_env=False),
-                    ) as client:
+                    )
+                    try:
                         model = OllamaModel(
                             self.config.model,
                             provider=OllamaProvider(openai_client=client),
                         )
                         output, history = await self._run(model, message)
-            # Commit only after the request and client cleanup both succeed.
-            self._history = history
-            return output
+                    finally:
+                        await self._close_client(client)
+            # The desktop accepts this only after worker cleanup and the final
+            # cancellation check. Discarded/cancelled answers never enter context.
+            return ChatReply(output, history)
         except ChatError:
             raise
         except (TimeoutError, ModelTimeoutError, ModelRequestTimeout) as exc:
@@ -95,6 +118,22 @@ class ChatService:
         except Exception as exc:
             # Provider errors can contain response bodies; never render them raw.
             raise ChatError("The local AI request failed. Please try again.") from exc
+
+    @staticmethod
+    async def _close_client(client: AsyncOpenAI) -> None:
+        # Cancellation can arrive during close itself. Keep a strong reference
+        # and finish cleanup before propagating it; never leave an orphan task
+        # for asyncio.run() to cancel a second time during loop shutdown.
+        cleanup = asyncio.create_task(client.close())
+        interrupted = False
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                interrupted = True
+        cleanup.result()
+        if interrupted:
+            raise asyncio.CancelledError
 
     async def _run(self, model: Model, message: str) -> tuple[str, list[ModelMessage]]:
         agent = Agent(

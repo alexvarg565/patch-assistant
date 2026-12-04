@@ -88,13 +88,16 @@ silently changes endpoints or enables reasoning.
 - Accepts messages through Enter or Send; ignores blank input.
 - Automatically expands on a message and displays the local AI reply as plain text.
 - Disables input and Send during generation to prevent duplicate requests.
+- Enables Cancel while inference is pending; cancelled turns are excluded from model context.
 - Supports an Always on top checkbox.
 
 The requested compact and expanded sizes are 360 × 220 and 700 × 480. Qt can
 enlarge a window to satisfy layout minimums, depending on fonts and display scale.
-Chat history exists only for the lifetime of the window. Successful exchanges are
+Chat history exists only for the lifetime of the window. Accepted successful exchanges are
 sent back to the model on subsequent turns; failed exchanges remain visible in
-the transcript but are excluded from model context. Restarting Patch clears both.
+the transcript but are excluded from model context. Cancelled user messages and
+the `Request cancelled.` notice likewise remain visible only in the transcript.
+Restarting Patch clears both.
 
 | State | Meaning |
 | --- | --- |
@@ -276,6 +279,7 @@ tests/
     fake_serial.py
     test_hardware.py
     test_hardware_ui.py
+    test_cancellation.py # Worker/UI races, cleanup, cancellation, and recovery
 ```
 
 Startup constructs one chat service and injects it into the window. Each accepted
@@ -285,16 +289,56 @@ the loop that created them. Queued Qt signals deliver results and errors to GUI
 slots; the worker never touches widgets. The existing stylesheet and layout are
 preserved.
 
-`AppState` and `ChatError` are independent of Qt. The window emits `state_changed`
+The service prepares a `ChatReply` without changing session history. After the
+worker and its asyncio loop have finished, the GUI either accepts that reply or
+discards it if cancellation/closing won. `ChatService.reply()` remains a convenience
+API for non-UI callers that accept successful answers immediately. The worker
+uses `prepare_reply()`; the desktop uses `accept_reply()` only at delivery.
+
+`AppState`, `ChatReply`, and `ChatError` are independent of Qt. The window emits `state_changed`
 for presentation transitions, forwarding the same states to the optional serial
 worker. Inference and model configuration stay outside UI code.
 
-There is no Cancel button yet. Closing during generation defers window closure
-until the request completes or its deadline expires, with a visible closing
-status. The GUI remains responsive, and no thread is forcibly terminated. A local
-timeout stops waiting; it does not guarantee the Ollama server stops computation
-immediately. Responses are buffered, not streamed. Long sessions have no automatic
-context trimming and can exceed the model/server context limit; restart to reset.
+## Cancellation and shutdown
+
+Click **Cancel** while a request is pending. The button disables immediately and
+the status reads **Cancelling...**. Cancellation is cooperative: the GUI sets a
+thread-safe intent flag and schedules `Task.cancel()` on the worker's asyncio
+loop via `call_soon_threadsafe`. Requests cancelled before the task starts never
+call the model. Repeated Cancel/close calls do not inject another cancellation
+into the same task during cleanup. The HTTP client is closed before the loop
+exits; cancellation during HTTP close waits for that owned cleanup to finish.
+See [Python's task cancellation documentation](https://docs.python.org/3.12/library/asyncio-task.html#task-cancellation).
+
+Input and Send remain disabled until the old worker has fully finished. There is
+never a second active client request. The transcript then shows `Request cancelled.`,
+the AI returns to **Ready**, and input becomes available again. While cleanup is
+pending the existing **Thinking** application state remains on the LCD; afterwards
+the connected LCD receives **Ready**. No new firmware states are required.
+Cancelling is not an AI Error or a hardware disconnect.
+
+Completion is accepted in the GUI only after a zero-time `QThread.wait(0)` confirms
+thread shutdown. If needed, a Qt timer polls again without blocking. A Cancel or
+close arriving after generation but before that acceptance still discards the
+answer and its proposed history. Once the answer has been accepted/displayed,
+Cancel is disabled and does not remove that completed turn. The same thread-exit
+check protects hardware worker deletion. This accounts for Qt's distinction
+between [the finished signal and all thread cleanup completing](https://doc.qt.io/qt-6/qthread.html#finished).
+
+Closing during inference requests cancellation immediately rather than waiting
+for normal generation or the 60-second inference deadline. Input is disabled and
+the window stays responsive while AI cleanup and hardware disconnect proceed
+independently. Both worker objects remain alive until their native threads finish;
+then the window closes. Hardware sends a best-effort **Offline** before releasing
+the COM port. Qt threads are never forcibly terminated or synchronously joined
+with a positive timeout on the GUI thread.
+
+Ollama may continue computing briefly after Patch cancels/closes the HTTP request;
+local cancellation does not prove backend preemption, immediate GPU release, or
+model unloading. Blocking third-party code that does not yield or finish cleanup
+can delay cancellation/shutdown. Patch keeps the GUI responsive and waits safely
+rather than destroying a running worker. Responses remain buffered, not streamed.
+Long sessions have no automatic context trimming; restart to reset context.
 
 ## Automated verification
 
@@ -313,6 +357,12 @@ Default tests use fake services, PydanticAI FunctionModel, and mocked HTTP
 transports. Real HTTP transport is blocked in offline tests. The `httpx2`
 development dependency is the already-installed OpenAI/PydanticAI HTTP library,
 used to mock and verify request serialization without a running server.
+Cancellation tests use controlled async barriers, fake models, mocked HTTP
+transports, and fake serial devices. They cover before-start cancellation,
+in-flight cancellation, late results/errors, repeated Cancel, cancellation during
+HTTP/asyncio cleanup, undelivered-completion races, history isolation, serial
+recovery, and closing with both workers active. Physical LCD behavior and the
+Ollama server's internal compute cancellation still require manual observation.
 
 Startup tests check the installed console entry point and module launcher in
 separate processes. They show the real window, schedule an immediate exit through
@@ -351,8 +401,18 @@ Run `uv run --locked patch-assistant` in a normal desktop session and check:
    Restart Ollama and submit again to verify recovery. A missing model should
    suggest the pull command. These checks require a real server environment and
    are not part of offline CI.
-8. Closing when idle exits normally. Closing during inference remains responsive
-   and exits after completion or timeout. Repeat startup using the module command.
+8. Submit a request for a detailed explanation and click Cancel while it is
+   pending. Confirm Cancelling is shown, then Ready, with no generated answer from
+   that cancelled turn. Confirm input and Send recover and another message works.
+   Repeat with an immediate Cancel; clicking Cancel after an accepted answer
+   should do nothing. If connected, the LCD should return to Ready without losing
+   its hardware connection.
+9. Close during a pending request, including immediately after Cancel. Confirm
+   the window stays responsive and exits after cleanup without waiting for the
+   full inference deadline. With the Arduino connected, verify Offline and port
+   release. Repeat startup/close using the module command. Observing Ollama's CPU
+   or GPU activity may reveal residual backend work; Patch does not guarantee an
+   instantaneous stop on the server.
 
 Offscreen tests verify Qt state and window flags. Native stacking, decorations,
 focus, display scaling, and visual appearance still require these manual checks.
