@@ -1,6 +1,7 @@
 """Qt-independent local inference, session history, and application states."""
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -11,11 +12,14 @@ from pydantic_ai.exceptions import (
     ModelHTTPError,
     ModelRequestTimeout,
     ModelTimeoutError,
+    UnexpectedModelBehavior,
 )
-from pydantic_ai.messages import ModelMessage, ThinkingPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ThinkingPart
 from pydantic_ai.models import Model
 from pydantic_ai.models.ollama import OllamaModel
 from pydantic_ai.models.openai import OpenAIChatModelSettings
+from pydantic_ai.profiles import merge_profile
+from pydantic_ai.profiles.openai import OpenAIModelProfile
 from pydantic_ai.providers.ollama import OllamaProvider
 
 from patch_assistant.config import PATCH_IDENTITY, ChatConfig
@@ -35,6 +39,42 @@ class ChatError(Exception):
     def __init__(self, message: str, state: AppState = AppState.ERROR) -> None:
         super().__init__(message)
         self.state = state
+
+
+class ReasoningError(ChatError):
+    """A policy violation; any previously displayed partial answer must be removed."""
+
+
+def safe_stream_text(response: ModelResponse, *, final: bool = False) -> str:
+    """Validate typed parts before exposing text, including split tag prefixes."""
+    text = "".join(
+        part.content for part in response.parts if isinstance(part, TextPart)
+    )
+    if any(
+        isinstance(part, ThinkingPart) and (part.content or "").strip()
+        for part in response.parts
+    ) or any(tag in text.lower() for tag in ("<think", "</think")):
+        raise ReasoningError(
+            "Ollama returned reasoning despite thinking being disabled. "
+            "Update Ollama and retry; this response was rejected."
+        )
+    # Retain a possible tag prefix until the next snapshot resolves it. This
+    # catches '<th' + 'ink>...' before either the marker or its body is displayed.
+    lower = text.lower()
+    held = max(
+        (
+            size
+            for tag in ("<think", "</think")
+            for size in range(1, len(tag))
+            if lower.endswith(tag[:size])
+        ),
+        default=0,
+    )
+    if held and final:
+        raise ReasoningError(
+            "Ollama ended with an ambiguous reasoning marker; response rejected."
+        )
+    return text[:-held] if held else text
 
 
 @dataclass(frozen=True)
@@ -66,14 +106,16 @@ class ChatService:
         if reply.history is not None:
             self._history = reply.history
 
-    async def prepare_reply(self, message: str) -> ChatReply:
+    async def prepare_reply(
+        self, message: str, on_text: Callable[[str], None] | None = None
+    ) -> ChatReply:
         message = message.strip()
         if not message:
             raise ChatError("Please enter a message.")
         try:
             async with asyncio.timeout(self.config.timeout_seconds):
                 if self._model is not None:
-                    output, history = await self._run(self._model, message)
+                    output, history = await self._run(self._model, message, on_text)
                 else:
                     # Own/close the client in this request's loop. No cross-thread
                     # connection pools, proxy environment, or automatic SDK retries.
@@ -88,8 +130,16 @@ class ChatService:
                         model = OllamaModel(
                             self.config.model,
                             provider=OllamaProvider(openai_client=client),
+                            # The compatibility SDK otherwise synthesizes a stop
+                            # reason at EOF, potentially accepting a severed stream.
+                            profile=merge_profile(
+                                OllamaProvider.model_profile(self.config.model),
+                                OpenAIModelProfile(
+                                    openai_chat_streaming_requires_finish_reason=True
+                                ),
+                            ),
                         )
-                        output, history = await self._run(model, message)
+                        output, history = await self._run(model, message, on_text)
                     finally:
                         await self._close_client(client)
             # The desktop accepts this only after worker cleanup and the final
@@ -115,6 +165,10 @@ class ChatService:
             raise ChatError(
                 f"Ollama API error ({exc.status_code}). Check Ollama and try again."
             ) from exc
+        except UnexpectedModelBehavior as exc:
+            raise ChatError(
+                "The local AI request failed to return a valid answer. Please try again."
+            ) from exc
         except Exception as exc:
             # Provider errors can contain response bodies; never render them raw.
             raise ChatError("The local AI request failed. Please try again.") from exc
@@ -135,7 +189,9 @@ class ChatService:
         if interrupted:
             raise asyncio.CancelledError
 
-    async def _run(self, model: Model, message: str) -> tuple[str, list[ModelMessage]]:
+    async def _run(
+        self, model: Model, message: str, on_text: Callable[[str], None] | None
+    ) -> tuple[str, list[ModelMessage]]:
         agent = Agent(
             model,
             name="Patch",
@@ -147,18 +203,26 @@ class ChatService:
             ),
             retries=0,
         )
-        result = await agent.run(message, message_history=list(self._history))
-        output = result.output.strip()
-        # Fail closed if a server/model ignores the API's reasoning switch.
-        if any(
-            isinstance(part, ThinkingPart) and part.content.strip()
-            for item in result.new_messages()
-            for part in item.parts
-        ) or any(tag in output.lower() for tag in ("<think", "</think")):
-            raise ChatError(
-                "Ollama returned reasoning despite thinking being disabled. "
-                "Update Ollama and retry; this response was not displayed."
-            )
-        if not output:
-            raise ChatError("Ollama returned no answer. Please try again.")
-        return output, result.all_messages()
+        async with agent.run_stream(
+            message, message_history=list(self._history)
+        ) as result:
+            previous = ""
+            # Inspect every typed snapshot; reasoning never goes through a text-
+            # only stream. Cumulative snapshots avoid delta assembly/history traps.
+            async for response in result.stream_response(debounce_by=None):
+                text = safe_stream_text(response)
+                if response.state == "complete" and not text.strip():
+                    raise ChatError("Ollama returned no answer. Please try again.")
+                if text != previous and text.strip() and on_text is not None:
+                    on_text(text)
+                previous = text
+            safe_stream_text(result.response, final=True)
+            if result.response.state != "complete":
+                raise ChatError("Ollama stream ended early. Please try again.")
+            # get_output validates/caches the assembled output. Never commit the
+            # UI's throttled snapshots or rely on stream_text(delta=True) history.
+            output = (await result.get_output()).strip()
+            safe_stream_text(ModelResponse(parts=[TextPart(output)]), final=True)
+            if not output:
+                raise ChatError("Ollama returned no answer. Please try again.")
+            return output, result.all_messages()

@@ -12,6 +12,7 @@ class ChatWorker(QThread):
     succeeded = Signal(str)
     failed = Signal(object)
     cancelled = Signal()
+    text_available = Signal()
 
     def __init__(self, service: ChatService, message: str, parent=None) -> None:
         super().__init__(parent)
@@ -24,6 +25,25 @@ class ChatWorker(QThread):
         self.reply: ChatReply | None = None
         self.error: ChatError | None = None
         self.was_cancelled = False
+        self._text_lock = threading.Lock()
+        self._latest_text = ""
+        self._text_notification_pending = False
+
+    def _publish_text(self, text: str) -> None:
+        if self.cancellation_requested:
+            return
+        with self._text_lock:
+            self._latest_text = text
+            notify = not self._text_notification_pending
+            self._text_notification_pending = True
+        if notify:
+            self.text_available.emit()
+
+    def take_text(self) -> str:
+        """Coalesce snapshots: at most one outstanding Qt notification."""
+        with self._text_lock:
+            self._text_notification_pending = False
+            return self._latest_text
 
     @property
     def cancellation_requested(self) -> bool:
@@ -51,7 +71,9 @@ class ChatWorker(QThread):
             try:
                 if self._cancel_requested.is_set():
                     raise asyncio.CancelledError
-                return await self.service.prepare_reply(self.message)
+                return await self.service.prepare_reply(
+                    self.message, self._publish_text
+                )
             finally:
                 # Cancellation after this point still discards the prepared answer,
                 # but cannot interfere with asyncio.run's own loop shutdown.
