@@ -68,11 +68,20 @@ provides the compatible model/provider. The installed Ollama 0.40.19 with
 the request returned final text without a reasoning field. Mocked HTTP tests
 also verify that Patch sends the switch on every turn.
 
-Server versions and model templates can differ. Patch buffers the complete answer
-and rejects nonempty PydanticAI thinking parts or text containing think tags; it
-displays an actionable error rather than those traces and does not retain that
-exchange as context. This check recognizes structured/tagged reasoning, not
-arbitrary untagged prose. Prompts alone cannot guarantee model behavior.
+Server versions and model templates can differ. Every streamed response snapshot
+is checked for nonempty PydanticAI `ThinkingPart` content and case-insensitive
+`<think` / `</think` markers before its `TextPart` text is forwarded. Potential
+marker suffixes, such as `<th`, are held until a later chunk resolves them; tags
+split across chunks cannot bypass the check. An ambiguous marker prefix at the
+end is conservatively rejected, which can reject legitimate text ending in `<`.
+The completed output is checked again before preparing history.
+
+On a reasoning violation, the stream stops, any active partial answer is removed
+from the transcript, an actionable error is shown, and the turn is not retained
+as context. Previously displayed text cannot be retroactively unseen. Arbitrary
+untagged reasoning in free-form text cannot reliably be identified; only typed
+reasoning and recognized markers are detected. Prompts alone cannot guarantee
+model behavior.
 
 If your server ignores this switch, update Ollama first. The smallest fallback
 would be a Qt-independent inference adapter using native `/api/chat` with
@@ -87,6 +96,7 @@ silently changes endpoints or enables reasoning.
 - Expands or collapses the workspace while retaining chat history.
 - Accepts messages through Enter or Send; ignores blank input.
 - Automatically expands on a message and displays the local AI reply as plain text.
+- Displays actual model output progressively in one active transcript entry.
 - Disables input and Send during generation to prevent duplicate requests.
 - Enables Cancel while inference is pending; cancelled turns are excluded from model context.
 - Supports an Always on top checkbox.
@@ -103,7 +113,7 @@ Restarting Patch clears both.
 | --- | --- |
 | Ready | Accepting input; server availability has not been proactively checked |
 | Thinking | Waiting for the local model's answer; does not mean reasoning is enabled |
-| Responding | Delivering the buffered final answer to the transcript; a brief transition |
+| Responding | Receiving and displaying provisional answer text until the request finishes |
 | Error | Timeout, rejected reasoning, invalid response, or other API failure |
 | Offline | Cannot reach Ollama, or the configured model is unavailable |
 
@@ -196,8 +206,8 @@ to be discarded through its newline. There is no JSON, dynamic String, or serial
    automatic port selection, connection, or scanning at launch.
 4. Allow up to six seconds for the reset/handshake. The Hardware label should say
    `Connected | COMx`, and the LCD should show Patch's current application state.
-5. Send a chat message: expect Thinking, briefly Responding, then Ready. The
-   response is buffered, so Responding can be too brief to read on the LCD.
+5. Send a chat message: expect Thinking until the first displayed text, then
+   Responding while the answer streams, and Ready when the turn is accepted.
 6. Click **Disconnect** or close Patch. A best-effort Offline command is sent and
    the port is released. Closing waits asynchronously for serial work to finish;
    the GUI does not block or forcibly terminate the thread.
@@ -280,6 +290,8 @@ tests/
     test_hardware.py
     test_hardware_ui.py
     test_cancellation.py # Worker/UI races, cleanup, cancellation, and recovery
+    model_fakes.py      # Adapt existing model regressions to a streaming test API
+    test_streaming.py   # Chunk assembly, SSE faults, reasoning, and GUI updates
 ```
 
 Startup constructs one chat service and injects it into the window. Each accepted
@@ -289,7 +301,8 @@ the loop that created them. Queued Qt signals deliver results and errors to GUI
 slots; the worker never touches widgets. The existing stylesheet and layout are
 preserved.
 
-The service prepares a `ChatReply` without changing session history. After the
+The service streams provisional text and prepares a `ChatReply` without changing
+session history. After the
 worker and its asyncio loop have finished, the GUI either accepts that reply or
 discards it if cancellation/closing won. `ChatService.reply()` remains a convenience
 API for non-UI callers that accept successful answers immediately. The worker
@@ -298,6 +311,43 @@ uses `prepare_reply()`; the desktop uses `accept_reply()` only at delivery.
 `AppState`, `ChatReply`, and `ChatError` are independent of Qt. The window emits `state_changed`
 for presentation transitions, forwarding the same states to the optional serial
 worker. Inference and model configuration stay outside UI code.
+
+## Streaming responses
+
+The installed PydanticAI **2.77.0** API was inspected before implementation.
+Patch uses `Agent.run_stream()` and cumulative typed snapshots from
+`StreamedRunResult.stream_response(debounce_by=None)`, through the existing
+Ollama model/provider. This is real HTTP/SSE model streaming, not timed playback
+of a completed answer. Raw `PartStartEvent`/`PartDeltaEvent` processing is avoided:
+snapshots already distinguish `TextPart` from `ThinkingPart` while preserving
+their accumulated contents for safety checks.
+
+Cumulative text replaces the current response; it is never concatenated as if it
+were a delta. After the stream ends, `get_output()` validates/caches the complete
+answer and `all_messages()` supplies its full history for the staged reply.
+`stream_text(delta=True)` is not used: it yields deltas and skips output validators,
+and a text-only iterator does not expose the reasoning parts we must inspect.
+History is taken from the completed result, never from UI snapshots or an assumed
+delta accumulator. See the [PydanticAI streaming result API](https://ai.pydantic.dev/api/result/).
+
+The Ollama compatibility profile requires an explicit provider finish reason;
+an abruptly ended stream is rejected rather than treated as a successful partial
+answer. The model name, identity prompt, thinking-disabled setting, local-only
+HTTP client, 60-second request deadline, and token limit are unchanged.
+
+Only safe answer text reaches the worker's latest-snapshot buffer. It allows one
+outstanding Qt notification, and the GUI coalesces updates on a 40 ms timer (about
+25 updates/second at most, plus final delivery). The timer does not generate or
+simulate tokens. Final delivery uses the fully validated answer. All transcript
+edits occur on the GUI thread, replace one active response using Qt text positions,
+and scroll to the end. Unicode, newlines, collapse/expand, and Always on Top remain
+supported. Very fast short answers may finish before an intermediate repaint.
+
+Streamed text is provisional until the worker exits and the GUI accepts the turn.
+Cancelled text is labelled `Patch [incomplete: cancelled]`; ordinary timeout,
+network, or provider failures label an existing prefix `Patch [incomplete: error]`
+and show a separate error message. Reasoning violations instead remove the prefix.
+No failed/cancelled partial exchange enters future model context.
 
 ## Cancellation and shutdown
 
@@ -312,16 +362,19 @@ See [Python's task cancellation documentation](https://docs.python.org/3.12/libr
 
 Input and Send remain disabled until the old worker has fully finished. There is
 never a second active client request. The transcript then shows `Request cancelled.`,
-the AI returns to **Ready**, and input becomes available again. While cleanup is
-pending the existing **Thinking** application state remains on the LCD; afterwards
-the connected LCD receives **Ready**. No new firmware states are required.
+the AI returns to **Ready**, and input becomes available again. Once cancellation
+is requested, pending notifications, timer updates, and late producer text are
+ignored. A shown prefix is marked incomplete immediately. While cleanup is pending,
+the existing **Thinking** or **Responding** application state remains on the LCD;
+afterwards the connected LCD receives **Ready**. No new firmware states are required.
 Cancelling is not an AI Error or a hardware disconnect.
 
 Completion is accepted in the GUI only after a zero-time `QThread.wait(0)` confirms
 thread shutdown. If needed, a Qt timer polls again without blocking. A Cancel or
 close arriving after generation but before that acceptance still discards the
-answer and its proposed history. Once the answer has been accepted/displayed,
-Cancel is disabled and does not remove that completed turn. The same thread-exit
+answer and its proposed history, even if the full provisional text was already
+visible. Once the turn has been accepted and returns to Ready, Cancel is disabled
+and does not remove that completed turn. The same thread-exit
 check protects hardware worker deletion. This accounts for Qt's distinction
 between [the finished signal and all thread cleanup completing](https://doc.qt.io/qt-6/qthread.html#finished).
 
@@ -337,7 +390,7 @@ Ollama may continue computing briefly after Patch cancels/closes the HTTP reques
 local cancellation does not prove backend preemption, immediate GPU release, or
 model unloading. Blocking third-party code that does not yield or finish cleanup
 can delay cancellation/shutdown. Patch keeps the GUI responsive and waits safely
-rather than destroying a running worker. Responses remain buffered, not streamed.
+rather than destroying a running worker.
 Long sessions have no automatic context trimming; restart to reset context.
 
 ## Automated verification
@@ -363,6 +416,10 @@ in-flight cancellation, late results/errors, repeated Cancel, cancellation durin
 HTTP/asyncio cleanup, undelivered-completion races, history isolation, serial
 recovery, and closing with both workers active. Physical LCD behavior and the
 Ollama server's internal compute cancellation still require manual observation.
+Streaming tests also exercise genuine multi-chunk FunctionModel/SSE transports,
+complete context assembly, split/structured reasoning rejection, abrupt EOF,
+timeouts, partial-error labels, queued late chunks, GUI thread affinity,
+coalescing, and Arduino state notifications without a physical device.
 
 Startup tests check the installed console entry point and module launcher in
 separate processes. They show the real window, schedule an immediate exit through
@@ -401,9 +458,11 @@ Run `uv run --locked patch-assistant` in a normal desktop session and check:
    Restart Ollama and submit again to verify recovery. A missing model should
    suggest the pull command. These checks require a real server environment and
    are not part of offline CI.
-8. Submit a request for a detailed explanation and click Cancel while it is
-   pending. Confirm Cancelling is shown, then Ready, with no generated answer from
-   that cancelled turn. Confirm input and Send recover and another message works.
+8. Submit a request for a detailed explanation. Confirm text appears progressively
+   in a single response and the LCD changes Thinking → Responding → Ready. Click
+   Cancel during another answer: confirm Cancelling is shown, the prefix stops
+   changing and is marked incomplete, then Ready. Confirm input and Send recover
+   and another message works without using the cancelled exchange as context.
    Repeat with an immediate Cancel; clicking Cancel after an accepted answer
    should do nothing. If connected, the LCD should return to Ready without losing
    its hardware connection.

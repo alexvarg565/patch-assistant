@@ -117,7 +117,7 @@ def test_injected_service_receives_trimmed_message(qapp, wait_until):
         def __init__(self):
             self.messages = []
 
-        async def prepare_reply(self, message):
+        async def prepare_reply(self, message, on_text=None):
             self.messages.append(message)
             return ChatReply("Service reply")
 
@@ -145,7 +145,7 @@ class ControlledChatService(ChatService):
         self.thread_id = None
         self.error = error
 
-    async def prepare_reply(self, message):
+    async def prepare_reply(self, message, on_text=None):
         self.calls.append(message)
         self.thread_id = threading.get_ident()
         self.started.set()

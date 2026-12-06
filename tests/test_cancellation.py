@@ -4,8 +4,8 @@ import asyncio
 import threading
 
 import pytest
+from model_fakes import buffered_model
 from pydantic_ai.messages import ModelResponse, TextPart, UserPromptPart
-from pydantic_ai.models.function import FunctionModel
 from PySide6.QtCore import QTimer
 from PySide6.QtTest import QSignalSpy
 
@@ -23,7 +23,7 @@ class PendingService(ChatService):
         self.after_cancel = after_cancel
         self.calls = 0
 
-    async def prepare_reply(self, message):
+    async def prepare_reply(self, message, on_text=None):
         self.calls += 1
         self.started.set()
         try:
@@ -131,7 +131,7 @@ def test_cancel_while_asyncio_run_is_finalizing(workers, wait_until):
     class FinalizingService(ChatService):
         cleanup_gate = gate
 
-        async def prepare_reply(self, message):
+        async def prepare_reply(self, message, on_text=None):
             async def resource():
                 try:
                     yield
@@ -172,7 +172,7 @@ def test_cancel_button_restores_ready_and_allows_serial_recovery(window, wait_un
         finally:
             active.pop()
 
-    window.chat_service = ChatService(model=FunctionModel(model_reply))
+    window.chat_service = ChatService(model=buffered_model(model_reply))
     states = []
     window.state_changed.connect(states.append)
     assert not window.cancel_button.isEnabled()
@@ -228,7 +228,7 @@ def test_completed_but_undelivered_answer_can_still_be_cancelled(
     async def quick_model(messages, info):
         return ModelResponse(parts=[TextPart("Undelivered answer")])
 
-    service = ChatService(model=FunctionModel(quick_model))
+    service = ChatService(model=buffered_model(quick_model))
     window.chat_service = service
     window.message.setText("Undelivered turn")
     window.send_message()
@@ -252,7 +252,7 @@ def test_cancel_after_accepted_completion_is_noop(window, wait_until):
     async def quick_model(messages, info):
         return ModelResponse(parts=[TextPart("Accepted answer")])
 
-    service = ChatService(model=FunctionModel(quick_model))
+    service = ChatService(model=buffered_model(quick_model))
     window.chat_service = service
     window.message.setText("Accepted turn")
     window.send_message()
@@ -268,20 +268,20 @@ def test_cancel_after_accepted_completion_is_noop(window, wait_until):
 
 @pytest.mark.parametrize("close", [False, True])
 def test_completion_acceptance_wins_over_reentrant_late_cancel(
-    window, wait_until, close
+    window, wait_until, close, monkeypatch
 ):
     async def quick_model(messages, info):
         return ModelResponse(parts=[TextPart("Accepted answer")])
 
-    service = ChatService(model=FunctionModel(quick_model))
+    service = ChatService(model=buffered_model(quick_model))
     window.chat_service = service
-    window.state_changed.connect(
-        lambda state: (
-            (window.close() if close else window.cancel_message())
-            if state == AppState.RESPONDING
-            else None
-        )
-    )
+    original_accept = service.accept_reply
+
+    def accept_and_cancel(reply):
+        original_accept(reply)
+        window.close() if close else window.cancel_message()
+
+    monkeypatch.setattr(service, "accept_reply", accept_and_cancel)
     window.message.setText("Accepted turn")
     window.send_message()
     wait_until(lambda: window._worker is None)

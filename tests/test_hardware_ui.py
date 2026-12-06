@@ -198,7 +198,7 @@ def test_shutdown_waits_for_chat_and_hardware_independently(
     started = threading.Event()
 
     class PendingChat(ChatService):
-        async def prepare_reply(self, message):
+        async def prepare_reply(self, message, on_text=None):
             started.set()
             while not release.is_set():
                 await asyncio.sleep(0.005)
@@ -226,7 +226,7 @@ def test_cancellation_returns_connected_lcd_to_ready(hardware_window, wait_until
     started = threading.Event()
 
     class PendingChat(ChatService):
-        async def prepare_reply(self, message):
+        async def prepare_reply(self, message, on_text=None):
             started.set()
             await asyncio.Future()
 
@@ -242,3 +242,40 @@ def test_cancellation_returns_connected_lcd_to_ready(hardware_window, wait_until
     assert window.state == AppState.READY
     assert b"STATE ERROR\n" not in rig.device.writes
     assert b"STATE RESPONDING\n" not in rig.device.writes
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_streaming_lcd_states(hardware_window, wait_until, cancel):
+    window, rig = hardware_window
+    refresh_and_select(window, wait_until)
+    connect(window, wait_until)
+    finish = threading.Event()
+
+    class StreamingChat(ChatService):
+        async def prepare_reply(self, message, on_text=None):
+            on_text("Streaming text")
+            while not finish.is_set():
+                await asyncio.sleep(0.005)
+            return ChatReply("Streaming text complete")
+
+    window.chat_service = StreamingChat()
+    try:
+        window.message.setText("Question")
+        window.send_message()
+        wait_until(lambda: b"STATE RESPONDING\n" in rig.device.writes)
+        assert window.state == AppState.RESPONDING
+        if cancel:
+            window.cancel_button.click()
+        else:
+            finish.set()
+        wait_until(lambda: window._worker is None)
+        wait_until(lambda: rig.device.writes[-1] == b"STATE READY\n")
+        assert [c for c in rig.device.writes if c.startswith(b"STATE ")] == [
+            b"STATE READY\n",
+            b"STATE THINKING\n",
+            b"STATE RESPONDING\n",
+            b"STATE READY\n",
+        ]
+        assert window.hardware._connected
+    finally:
+        finish.set()

@@ -60,7 +60,7 @@ def wait_until(qapp):
 
 
 class FakeChatService(ChatService):
-    async def prepare_reply(self, message):
+    async def prepare_reply(self, message, on_text=None):
         return ChatReply("Test reply")
 
 

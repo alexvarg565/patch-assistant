@@ -1,5 +1,5 @@
 from PySide6.QtCore import Qt, QTimer, Signal, Slot
-from PySide6.QtGui import QCloseEvent
+from PySide6.QtGui import QCloseEvent, QTextCursor
 from PySide6.QtWidgets import (
     QCheckBox,
     QHBoxLayout,
@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
 )
 
 from patch_assistant.hardware import HardwareService
-from patch_assistant.services import AppState, ChatError, ChatService
+from patch_assistant.services import AppState, ChatError, ChatService, ReasoningError
 from patch_assistant.ui.chat_worker import ChatWorker
 from patch_assistant.ui.hardware_panel import HardwarePanel
 
@@ -32,6 +32,12 @@ class PatchWindow(QWidget):
         self._worker: ChatWorker | None = None
         self._handling_result = False
         self._closing = False
+        self._response_start: int | None = None
+        self._partial_text = ""
+        self._stream_timer = QTimer(self)
+        self._stream_timer.setSingleShot(True)
+        self._stream_timer.setInterval(40)
+        self._stream_timer.timeout.connect(self._flush_stream)
         self.expanded = False
         self.setWindowTitle("Patch | Desktop Companion")
         self.resize(360, 220)
@@ -97,8 +103,13 @@ class PatchWindow(QWidget):
         self.message.setEnabled(False)
         self.send_button.setEnabled(False)
         self.cancel_button.setEnabled(True)
+        self._response_start = None
+        self._partial_text = ""
 
         self._worker = ChatWorker(self.chat_service, text, self)
+        self._worker.text_available.connect(
+            self._stream_available, Qt.ConnectionType.QueuedConnection
+        )
         # Publish the busy worker before notifying observers; a reentrant Cancel
         # or close from state_changed is then handled even before start().
         self._set_state(AppState.THINKING)
@@ -112,6 +123,8 @@ class PatchWindow(QWidget):
         if self._worker is None or self._handling_result:
             return
         self._worker.cancel()
+        self._stream_timer.stop()
+        self._mark_incomplete("cancelling")
         self.cancel_button.setEnabled(False)
         self.status.setText(
             "● Cancelling before closing..." if self._closing else "● Cancelling..."
@@ -122,10 +135,54 @@ class PatchWindow(QWidget):
         self.status.setText(f"● {state.value} | Local AI")
         self.state_changed.emit(state)
 
+    @Slot()
+    def _stream_available(self) -> None:
+        if (
+            self.sender() is self._worker
+            and self._worker is not None
+            and not self._worker.cancellation_requested
+            and not self._closing
+            and not self._stream_timer.isActive()
+        ):
+            self._stream_timer.start()
+
+    @Slot()
+    def _flush_stream(self) -> None:
+        worker = self._worker
+        if worker is None or worker.cancellation_requested or self._closing:
+            return
+        text = worker.take_text()
+        if text:
+            self._replace_response(text)
+            if (
+                not worker.cancellation_requested
+                and not self._closing
+                and self.state != AppState.RESPONDING
+            ):
+                self._set_state(AppState.RESPONDING)
+
+    def _replace_response(self, text: str, label: str = "Patch") -> None:
+        cursor = QTextCursor(self.history.document())
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        if self._response_start is None:
+            cursor.insertBlock()
+            self._response_start = cursor.position()
+        else:
+            cursor.setPosition(self._response_start, QTextCursor.MoveMode.KeepAnchor)
+        cursor.insertText(f"{label}: {text}")
+        self._partial_text = text
+        bar = self.history.verticalScrollBar()
+        bar.setValue(bar.maximum())
+
+    def _mark_incomplete(self, reason: str) -> None:
+        if self._response_start is not None:
+            self._replace_response(self._partial_text, f"Patch [incomplete: {reason}]")
+
     @Slot(str)
     def _receive_reply(self, text: str) -> None:
-        self._set_state(AppState.RESPONDING)
-        self.history.appendPlainText(f"Patch: {text}\n")
+        self._replace_response(text + "\n")
+        if self.state != AppState.RESPONDING:
+            self._set_state(AppState.RESPONDING)
 
     @Slot(object)
     def _receive_error(self, error: ChatError) -> None:
@@ -142,9 +199,11 @@ class PatchWindow(QWidget):
         if not worker.wait(0):
             QTimer.singleShot(10, self._finish_request)
             return
+        self._stream_timer.stop()
         self._handling_result = True
         self.cancel_button.setEnabled(False)
         if worker.cancellation_requested or worker.was_cancelled or self._closing:
+            self._mark_incomplete("cancelled")
             self.history.appendPlainText("Patch: Request cancelled.\n")
             self._set_state(AppState.READY)
         elif worker.reply is not None:
@@ -152,6 +211,13 @@ class PatchWindow(QWidget):
             self._receive_reply(worker.reply.text)
             self._set_state(AppState.READY)
         elif worker.error is not None:
+            if (
+                isinstance(worker.error, ReasoningError)
+                and self._response_start is not None
+            ):
+                self._replace_response("[Response rejected: reasoning detected.]")
+            else:
+                self._mark_incomplete("error")
             self._receive_error(worker.error)
         else:
             self._receive_error(

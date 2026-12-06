@@ -3,6 +3,7 @@ import json
 
 import httpx2
 import pytest
+from model_fakes import buffered_model
 from openai import DefaultAsyncHttpxClient
 from pydantic_ai.messages import (
     ModelResponse,
@@ -11,7 +12,6 @@ from pydantic_ai.messages import (
     ThinkingPart,
     UserPromptPart,
 )
-from pydantic_ai.models.function import FunctionModel
 
 from patch_assistant import services
 from patch_assistant.config import PATCH_IDENTITY, ChatConfig
@@ -28,7 +28,7 @@ def test_agent_identity_settings_and_session_context():
         assert not info.output_tools
         return ModelResponse(parts=[TextPart(f"Answer {len(calls)}")])
 
-    service = ChatService(model=FunctionModel(model_reply))
+    service = ChatService(model=buffered_model(model_reply))
     # Match the worker's separate event loop per request.
     assert asyncio.run(service.reply("  First question  ")) == "Answer 1"
     assert asyncio.run(service.reply("Follow-up")) == "Answer 2"
@@ -62,7 +62,7 @@ def test_sessions_are_independent():
         )
         return ModelResponse(parts=[TextPart("Answer")])
 
-    model = FunctionModel(reply)
+    model = buffered_model(reply)
     first = ChatService(model=model)
     second = ChatService(model=model)
     asyncio.run(first.reply("First"))
@@ -77,7 +77,7 @@ def test_blank_message_does_not_call_model(message):
         pytest.fail("Blank message reached the model")
 
     with pytest.raises(ChatError, match="enter a message"):
-        asyncio.run(ChatService(model=FunctionModel(unexpected)).reply(message))
+        asyncio.run(ChatService(model=buffered_model(unexpected)).reply(message))
 
 
 @pytest.mark.parametrize(
@@ -98,7 +98,7 @@ def test_reasoning_is_not_exposed_or_retained(parts):
             parts=parts if len(calls) == 1 else [TextPart("Safe reply")]
         )
 
-    service = ChatService(model=FunctionModel(reply))
+    service = ChatService(model=buffered_model(reply))
     with pytest.raises(ChatError, match="reasoning") as error:
         asyncio.run(service.reply("Rejected turn"))
     assert "private reasoning" not in str(error.value)
@@ -118,7 +118,7 @@ def test_wall_clock_deadline():
             cancelled.append(True)
 
     service = ChatService(
-        ChatConfig(timeout_seconds=0.05), model=FunctionModel(stalled)
+        ChatConfig(timeout_seconds=0.05), model=buffered_model(stalled)
     )
     with pytest.raises(ChatError, match="timed out") as error:
         asyncio.run(service.reply("Hello"))
@@ -152,6 +152,18 @@ def completion(content="Hello from Patch", **extra):
     }
 
 
+def stream_completion(content="Hello from Patch", **extra):
+    body = completion(content, **extra)
+    message = body["choices"][0].pop("message")
+    body["object"] = "chat.completion.chunk"
+    body["choices"][0]["delta"] = message
+    return httpx2.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        content=f"data: {json.dumps(body)}\n\ndata: [DONE]\n\n",
+    )
+
+
 def test_actual_ollama_wire_request_and_context(monkeypatch):
     requests = []
 
@@ -165,7 +177,7 @@ def test_actual_ollama_wire_request_and_context(monkeypatch):
         assert "think" not in body  # CLI/native API switch is not assumed.
         assert not body.get("tools")
         assert body["messages"][0] == {"role": "system", "content": PATCH_IDENTITY}
-        return httpx2.Response(200, json=completion())
+        return stream_completion()
 
     mock_ollama(monkeypatch, handler)
     service = ChatService()
@@ -203,7 +215,7 @@ def test_provider_errors_are_actionable_and_recoverable(
     def handler(request):
         requests.append(json.loads(request.content))
         if len(requests) > 1:
-            return httpx2.Response(200, json=completion())
+            return stream_completion()
         if failure == "connection":
             raise httpx2.ConnectError("private response", request=request)
         if failure == "timeout":
@@ -213,8 +225,8 @@ def test_provider_errors_are_actionable_and_recoverable(
         if failure == "malformed":
             return httpx2.Response(200, json={"invalid": True})
         if failure == "reasoning":
-            return httpx2.Response(200, json=completion(reasoning="private response"))
-        return httpx2.Response(200, json=completion(content="   "))
+            return stream_completion(reasoning="private response")
+        return stream_completion(content="   ")
 
     mock_ollama(monkeypatch, handler)
     service = ChatService()
@@ -243,7 +255,7 @@ def test_prepared_answer_changes_history_only_when_accepted():
         seen.append(messages)
         return ModelResponse(parts=[TextPart("Answer")])
 
-    service = ChatService(model=FunctionModel(model_reply))
+    service = ChatService(model=buffered_model(model_reply))
     asyncio.run(service.reply("Accepted first turn"))
     history = list(service._history)
     prepared = asyncio.run(service.prepare_reply("Discarded turn"))
@@ -269,7 +281,7 @@ def test_cancelling_http_request_closes_client_and_preserves_context(monkeypatch
                 await asyncio.Future()
             finally:
                 interrupted.append(True)
-        return httpx2.Response(200, json=completion())
+        return stream_completion()
 
     def client(**kwargs):
         instance = DefaultAsyncHttpxClient(
@@ -313,9 +325,7 @@ def test_cancellation_during_http_close_waits_for_resource_cleanup(monkeypatch):
 
     def client(**kwargs):
         return DefaultAsyncHttpxClient(
-            transport=SlowCloseTransport(
-                lambda request: httpx2.Response(200, json=completion())
-            ),
+            transport=SlowCloseTransport(lambda request: stream_completion()),
             **kwargs,
         )
 
